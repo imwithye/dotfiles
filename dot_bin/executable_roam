@@ -1,0 +1,191 @@
+#!/bin/sh
+#
+# roam — send all of this Mac's traffic through the iPhone while roaming
+#
+#   roam setup      build the Roaming location: everything off but the iPhone
+#   roam on         switch to Roaming, remembering where it came from
+#   roam off        switch back to where it came from
+#   roam status     the location, the services and where the default route goes
+#
+# A day with it:
+#
+#   roam setup      once, with the iPhone on the cable and Personal Hotspot on
+#   roam on         at the airport, before the Mac finds a free Wi-Fi
+#   roam status     is the default route really the iPhone
+#   roam off        home again, back to Automatic and the usual Wi-Fi
+#
+# Turning auto-join off network by network does not hold: iCloud keeps syncing
+# new ones in with auto-join on, and AirDrop or Sidecar turn Wi-Fi back on when
+# it was only switched off. A network location is the lever that stays put. In
+# Roaming every service but the iPhone's is disabled, so even with the Wi-Fi
+# radio on, nothing in that location can join a network or hold a route; the
+# only way out is the cable to the phone.
+#
+# `setup` re-runs cleanly: on an existing Roaming it puts the rules back,
+# which is what to do after a macOS update or a new adapter shows up. It leaves
+# you where you were, so building the location is never the same as roaming.
+# The iPhone has to be plugged in the first time, since a location only gets
+# the services the Mac can see when it is created.
+#
+# `on` writes down the location it leaves, and `off` goes back there; with
+# nothing written down it tries Automatic, then 自动, then any other one.
+#
+# Changing locations needs admin rights, so this asks sudo for them.
+#
+# Overrides:
+#
+#   ROAM_LOCATION      the location's name           (default Roaming)
+#   ROAM_KEEP          services left on, as an ERE   (default iPhone)
+
+set -eu
+
+LOCATION="${ROAM_LOCATION:-Roaming}"
+KEEP="${ROAM_KEEP:-iPhone}"
+# Where `on` writes down the location it left. Under state rather than cache:
+# losing it only means `off` has to guess, but nothing should sweep it up.
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/roam/previous"
+
+. "$(dirname "$0")/shared.sh"
+
+case "${1:-}" in -h|--help|help) usage; exit 0 ;; esac
+
+[ "$(uname -s)" = Darwin ] || die "roam only works on macOS"
+command -v networksetup >/dev/null || die "networksetup not found in PATH"
+
+# ---------------------------------------------------------------- helpers --
+
+current() { networksetup -getcurrentlocation; }
+exists() { networksetup -listlocations | grep -Fxq "$1"; }
+switch() { sudo networksetup -switchtolocation "$1" >/dev/null; }
+
+# The current location's services, one per line. The first line of the output
+# is a sentence about asterisks, and the asterisk itself marks a disabled one;
+# both go, since all the callers want is the names.
+services() { networksetup -listallnetworkservices | sed '1d; s/^\*//'; }
+kept() { printf '%s\n' "$1" | grep -Eiq "$KEEP"; }
+has_kept() { services | grep -Eiq "$KEEP"; }
+
+# Where `off` goes: the location `on` wrote down, if it still exists, else the
+# stock one under either of the names macOS gives it, else anything that is
+# not Roaming itself.
+home() {
+  if [ -s "$STATE" ]; then
+    _loc=$(cat "$STATE")
+    if [ "$_loc" != "$LOCATION" ] && exists "$_loc"; then
+      printf '%s\n' "$_loc"; return 0
+    fi
+  fi
+  for _loc in Automatic 自动; do
+    if exists "$_loc"; then printf '%s\n' "$_loc"; return 0; fi
+  done
+  networksetup -listlocations | grep -Fxv "$LOCATION" | head -n 1
+}
+
+# The default route's interface, and the service that owns it: route(8) knows
+# only en7, and the service order is the one place that pairs it with a name.
+route_iface() { route -n get default 2>/dev/null | awk '/interface:/ { print $2 }'; }
+iface_service() {
+  networksetup -listnetworkserviceorder | awk -v dev="$1" '
+    /^\([0-9*]+\) / { name = $0; sub(/^\([0-9*]+\) /, "", name) }
+    index($0, "Device: " dev ")") { print name; exit }'
+}
+
+# --------------------------------------------------------------- commands --
+
+cmd_setup() {
+  _from=$(current)
+
+  if exists "$LOCATION"; then
+    note "$LOCATION exists, putting its rules back"
+  else
+    has_kept || die "no iPhone service here; plug the iPhone in, turn on Personal Hotspot, tap Trust"
+    note "creating $LOCATION"
+    sudo networksetup -createlocation "$LOCATION" populate >/dev/null
+  fi
+
+  # -setnetworkserviceenabled only ever touches the current location, so the
+  # rules have to be laid down from inside it.
+  switch "$LOCATION"
+  if ! has_kept; then
+    switch "$_from"
+    die "$LOCATION has no iPhone service; plug it in, then: sudo networksetup -deletelocation $LOCATION && roam setup"
+  fi
+
+  # A heredoc, not a pipe, so the loop runs in this shell and a failed sudo
+  # stops the script instead of only its subshell.
+  _list=$(services)
+  while IFS= read -r _svc; do
+    [ -n "$_svc" ] || continue
+    if kept "$_svc"; then
+      sudo networksetup -setnetworkserviceenabled "$_svc" on
+      note "  keep     $_svc"
+    else
+      sudo networksetup -setnetworkserviceenabled "$_svc" off
+      note "  disable  $_svc"
+    fi
+  done <<EOF
+$_list
+EOF
+
+  [ "$_from" = "$LOCATION" ] || switch "$_from"
+  note "done; 'roam on' to start roaming"
+}
+
+cmd_on() {
+  exists "$LOCATION" || die "no location named $LOCATION; run 'roam setup' first"
+  _from=$(current)
+  if [ "$_from" = "$LOCATION" ]; then
+    note "already on $LOCATION"
+  else
+    mkdir -p "$(dirname "$STATE")"
+    printf '%s\n' "$_from" > "$STATE"
+    switch "$LOCATION"
+    note "$_from -> $LOCATION"
+    # The iPhone link takes a moment to come back after a location change, and
+    # a status read before that shows no route at all.
+    sleep 2
+  fi
+  cmd_status
+}
+
+cmd_off() {
+  _from=$(current)
+  [ "$_from" = "$LOCATION" ] || { note "not roaming (on $_from)"; return 0; }
+  _to=$(home)
+  [ -n "$_to" ] || die "no other location to go back to"
+  switch "$_to"
+  rm -f "$STATE"
+  note "$LOCATION -> $_to"
+}
+
+cmd_status() {
+  _loc=$(current)
+  printf 'location  %s\n' "$_loc"
+
+  _if=$(route_iface)
+  if [ -z "$_if" ]; then
+    printf 'route     none\n'
+    [ "$_loc" != "$LOCATION" ] || warn "no default route; is the iPhone on the cable with Personal Hotspot on?"
+  else
+    _svc=$(iface_service "$_if")
+    printf 'route     %s%s\n' "$_if" "${_svc:+ ($_svc)}"
+    if [ "$_loc" = "$LOCATION" ] && ! kept "${_svc:-}"; then
+      warn "roaming, but the default route is not the iPhone"
+    fi
+  fi
+
+  printf 'services\n'
+  networksetup -listallnetworkservices |
+    awk 'NR > 1 { if (sub(/^\*/, "")) print "  off  " $0; else print "  on   " $0 }'
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  setup)    cmd_setup ;;
+  on)       cmd_on ;;
+  off)      cmd_off ;;
+  status)   cmd_status ;;
+  "")       usage ;;
+  *)        die "unknown command '$cmd' (try: setup, on, off, status)" ;;
+esac
